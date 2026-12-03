@@ -30,6 +30,15 @@ for i in range(32):
     STEP.append(tuple(st))
     JUMP.append(tuple(ju))
 
+# per-square (step, jump) pairs: kings all 4 dirs, men forward 2 only
+DJ = []
+DB = []
+DW = []
+for i in range(32):
+    DJ.append(tuple((STEP[i][d], JUMP[i][d]) for d in range(4)))
+    DB.append(tuple((STEP[i][d], JUMP[i][d]) for d in (0, 1)))
+    DW.append(tuple((STEP[i][d], JUMP[i][d]) for d in (2, 3)))
+
 # piece codes: 0 empty, 1 black man, 2 black king, 3 white man, 4 white king
 PM = [0] * 32
 PK = [0] * 32
@@ -42,6 +51,7 @@ MATE = 10000
 NODES = 16000
 TT = {}
 KILL = {}
+HIST = {}
 nodes = 0
 
 def ev(b):
@@ -69,15 +79,13 @@ def ev(b):
 
 def jumps(b, i, s, path, out):
     p = b[i]
-    dirs = (0, 1, 2, 3) if p % 2 == 0 else (0, 1) if s == 1 else (2, 3)
+    dirs = DJ[i] if p % 2 == 0 else DB[i] if s == 1 else DW[i]
     moved = False
-    for d in dirs:
-        m = STEP[i][d]
+    for m, t in dirs:
         if m < 0:
             continue
         q = b[m]
         if q and (q > 2) == (s == 1):
-            t = JUMP[i][d]
             if t >= 0 and b[t] == 0:
                 moved = True
                 b[i] = 0
@@ -101,18 +109,15 @@ def caps(b, s):
     return out
 
 def gen(b, s):
-    c = caps(b, s)
-    if c:
-        return c
-    out = []
-    for i, p in enumerate(b):
-        if p and (p > 2) != (s == 1):
-            dirs = (0, 1, 2, 3) if p % 2 == 0 else (0, 1) if s == 1 else (2, 3)
-            for d in dirs:
-                t = STEP[i][d]
-                if t >= 0 and b[t] == 0:
-                    out.append((i, t))
-    return out
+    if not hascap(b, s):
+        out = []
+        for i, p in enumerate(b):
+            if p and (p > 2) != (s == 1):
+                for m, t in (DJ[i] if p % 2 == 0 else DB[i] if s == 1 else DW[i]):
+                    if m >= 0 and b[m] == 0:
+                        out.append((i, m))
+        return out
+    return caps(b, s)
 
 def iscap(m):
     return len(m) > 2 or abs((m[1] // 4) - (m[0] // 4)) == 2
@@ -122,13 +127,19 @@ def mid(a, c):
     rc, fc = c // 4, (c % 4) * 2 + (c // 4) % 2
     return ((ra + rc) // 2) * 4 + (((fa + fc) // 2) >> 1)
 
+MIDT = [-1] * 1024
+for a in range(32):
+    for c in range(32):
+        if abs((c // 4) - (a // 4)) == 2:
+            MIDT[a * 32 + c] = mid(a, c)
+
 def apply(b, path):
     nb = b[:]
     p = nb[path[0]]
     nb[path[0]] = 0
     for a, c in zip(path, path[1:]):
         if abs((c // 4) - (a // 4)) == 2:
-            nb[mid(a, c)] = 0
+            nb[MIDT[a * 32 + c]] = 0
     last = path[-1]
     if p == 1 and last >= 28:
         p = 2
@@ -141,37 +152,62 @@ def capval(b, path):
     v = 0
     for a, c in zip(path, path[1:]):
         if abs((c // 4) - (a // 4)) == 2:
-            v += 130 if b[mid(a, c)] % 2 == 0 else 100
+            v += 130 if b[MIDT[a * 32 + c]] % 2 == 0 else 100
     return v
 
 def order(b, s, moves, tt, ply):
+    kl = KILL.get(ply, ())
+    hs = 0 if s == 1 else 1024
     def sc(m):
         v = 0
         if m == tt:
             v += 100000
-        if iscap(m):
-            v += 1000 + capval(b, m)
+        if len(m) > 2 or abs((m[1] // 4) - (m[0] // 4)) == 2:
+            v += 1000
+            for a, c in zip(m, m[1:]):
+                if abs((c // 4) - (a // 4)) == 2:
+                    v += 130 if b[MIDT[a * 32 + c]] % 2 == 0 else 100
         p = b[m[0]]
         if (p == 1 and m[-1] >= 28) or (p == 3 and m[-1] < 4):
             v += 500
-        if m in KILL.get(ply, ()):
+        if m in kl:
             v += 800
+        h = HIST.get(hs + (m[0] << 5) + m[-1], 0)
+        v += h if h < 700 else 700
         return v
     return sorted(moves, key=sc, reverse=True)
 
 class Abort(Exception):
     pass
 
+def hascap(b, s):
+    for i, p in enumerate(b):
+        if p and (p > 2) != (s == 1):
+            for m, t in (DJ[i] if p % 2 == 0 else DB[i] if s == 1 else DW[i]):
+                if m >= 0 and t >= 0 and b[m] and (b[m] > 2) == (s == 1) and b[t] == 0:
+                    return True
+    return False
+
+def hasmove(b, s):
+    for i, p in enumerate(b):
+        if p and (p > 2) != (s == 1):
+            for m, t in (DJ[i] if p % 2 == 0 else DB[i] if s == 1 else DW[i]):
+                if m >= 0 and b[m] == 0:
+                    return True
+    return False
+
 def qs(b, s, alpha, beta, ply, qd):
     global nodes
     nodes += 1
     if nodes > NODES:
         raise Abort
-    moves = gen(b, s)
-    if not moves:
-        return -MATE + ply
-    if not iscap(moves[0]) or qd > 12:
+    if not hascap(b, s):
+        if not hasmove(b, s):
+            return -MATE + ply
         return s * ev(b)
+    if qd > 12:
+        return s * ev(b)
+    moves = caps(b, s)
     stand = s * ev(b)
     if stand >= beta:
         return beta
@@ -211,12 +247,13 @@ def search(b, s, depth, alpha, beta, ply):
     a = alpha
     ao = alpha
     for i, m in enumerate(ms):
+        nb = apply(b, m)
         if i == 0:
-            v = -search(apply(b, m), -s, depth - 1, -beta, -a, ply + 1)
+            v = -search(nb, -s, depth - 1, -beta, -a, ply + 1)
         else:
-            v = -search(apply(b, m), -s, depth - 1, -a - 1, -a, ply + 1)
+            v = -search(nb, -s, depth - 1, -a - 1, -a, ply + 1)
             if a < v < beta:
-                v = -search(apply(b, m), -s, depth - 1, -beta, -a, ply + 1)
+                v = -search(nb, -s, depth - 1, -beta, -a, ply + 1)
         if v > best:
             best, bestm = v, m
         if best > a:
@@ -237,6 +274,9 @@ def search(b, s, depth, alpha, beta, ply):
         if bestm not in k:
             k.insert(0, bestm)
             del k[2:]
+        HIST[(0 if s == 1 else 1024) + (bestm[0] << 5) + bestm[-1]] = HIST.get((0 if s == 1 else 1024) + (bestm[0] << 5) + bestm[-1], 0) + depth * depth
+        if len(HIST) > 20000:
+            HIST.clear()
     return best
 
 def choose(b, s):
@@ -250,7 +290,7 @@ def choose(b, s):
     d = 1
     try:
         while d <= 24:
-            ms = order(b, s, moves, None, 0)
+            ms = order(b, s, moves, best, 0)  # previous iteration's best first
             bv = -MATE
             bm = ms[0]
             a = -MATE
